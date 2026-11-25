@@ -1,3 +1,4 @@
+import html  # ← ファイル冒頭のimport群に追加してください
 import sys
 print("==========================================", flush=True)
 print("=== PERFECT_CODE_VERSION_V21_REACT_FIX ===", flush=True)
@@ -539,7 +540,7 @@ def fetch_hennge_details(service, processed_label_id):
                 continue
 
             body = get_email_body(msg['payload'])
-            clean_body = re.sub(r'<[^>]+>', ' ', body).replace('\r\n', ' ').replace('\n', ' ')
+            clean_body = html.unescape(re.sub(r'<[^>]+>', ' ', body)).replace('\r\n', ' ').replace('\n', ' ')
             url_match = re.search(r"https://[a-zA-Z0-9.-]*transfer\.hennge\.com/[a-zA-Z0-9_.~!*();:@&=+$,/?%#-]+", clean_body)
 
             if url_match and not url:
@@ -570,11 +571,16 @@ def fetch_hennge_details(service, processed_label_id):
 
         log_flush(f"🔗 取得したダウンロードURL: {url}")
 
-        url_dt = datetime.datetime.fromtimestamp(url_msg_timestamp)
-        after_date = url_dt.strftime('%Y/%m/%d')
-        before_date = (url_dt + datetime.timedelta(days=1)).strftime('%Y/%m/%d')
+        # 修正点1: JST基準かつ前後1日の余裕を持たせて日付跨ぎ・UTCズレを防止
+        url_dt = datetime.datetime.fromtimestamp(url_msg_timestamp, JST)
+        after_date = (url_dt - datetime.timedelta(days=1)).strftime('%Y/%m/%d')
+        before_date = (url_dt + datetime.timedelta(days=2)).strftime('%Y/%m/%d')
 
-        results_pass = service.users().messages().list(userId='me', q=f'(パスワード OR Password) after:{after_date} before:{before_date}', maxResults=50).execute()
+        results_pass = service.users().messages().list(
+            userId='me',
+            q=f'(パスワード OR Password) after:{after_date} before:{before_date}',
+            maxResults=50
+        ).execute()
         candidates = []
 
         for m in results_pass.get('messages', []):
@@ -582,15 +588,21 @@ def fetch_hennge_details(service, processed_label_id):
             headers = {h['name'].lower(): h['value'] for h in msg['payload'].get('headers', [])}
             p_timestamp = int(msg.get('internalDate', 0)) / 1000
             time_diff = abs(p_timestamp - url_msg_timestamp)
-            if time_diff > 7200 and m['id'] != url_msg_id: continue
+            if time_diff > 7200 and m['id'] != url_msg_id:
+                continue
 
-            clean_body_pass = re.sub(r'<[^>]+>', ' ', get_email_body(msg['payload'])).replace('\r\n', '\n').replace('\r', '\n')
+            raw_body = get_email_body(msg['payload'])
+            # 修正点2: ブロック/改行系HTMLタグを改行に戻してからタグ除去し、html.unescapeで &amp; 等を復元
+            text_with_newlines = re.sub(r'<(?:br|p|div|tr|li)[^>]*>', '\n', raw_body, flags=re.IGNORECASE)
+            no_tags = re.sub(r'<[^>]+>', '', text_with_newlines)
+            clean_body_pass = html.unescape(no_tags).replace('\r\n', '\n').replace('\r', '\n')
 
-            pat = r'(?:ファイルダウンロードパスワード|ファイルパスワード|ダウンロードパスワード|パスワード|Password)[:：]\s*\n?\s*([^\s]{12})'
+            # 修正点3: 改行を挟むパスワードおよび記号(&, |, ?等)を含む8〜24文字に柔軟対応
+            pat = r'(?:ファイルダウンロードパスワード|ファイルパスワード|ダウンロードパスワード|パスワード|Password)\s*[:：]\s*([^\s]{8,24})'
 
             for match_item in re.finditer(pat, clean_body_pass, re.IGNORECASE):
                 c_val = match_item.group(1).strip()
-                if not any(w in c_val.lower() for w in ["password", "japanese", "english", "hennge", "transfer", "http", "https"]):
+                if not any(w in c_val.lower() for w in ["password", "japanese", "english", "hennge", "transfer", "http", "https", "____", "----"]):
                     candidates.append((time_diff, c_val, headers.get('subject', ''), headers.get('date', ''), m['id'], time_diff))
 
         candidates.sort(key=lambda x: x[0])
