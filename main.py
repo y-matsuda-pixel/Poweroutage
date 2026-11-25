@@ -1,3 +1,5 @@
+import email
+from email import policy
 import html  # ← ファイル冒頭のimport群に追加してください
 import sys
 print("==========================================", flush=True)
@@ -132,20 +134,13 @@ def set_input_react(driver, el, val):
     driver.execute_script("""
         var el = arguments[0];
         var val = arguments[1];
-        var prototype = Object.getPrototypeOf(el);
-        var setter = Object.getOwnPropertyDescriptor(prototype, 'value') ? Object.getOwnPropertyDescriptor(prototype, 'value').set : Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        if (setter) {
-            setter.call(el, val);
-        } else {
-            el.value = val;
-        }
+        var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, val);
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
     """, el, val)
-    el.send_keys(Keys.SPACE)
-    el.send_keys(Keys.BACKSPACE)
     time.sleep(0.2)
-
+    
 def identify_column_key(text):
     txt_clean = text.lower().replace(' ', '').replace(' ', '').replace('\n', '')
     best_match_key = 'IGNORE'
@@ -500,20 +495,37 @@ def add_processed_label(service, msg_ids, label_id):
 
 def get_email_body(payload):
     plain_text, html_text = "", ""
+
+    def decode_part_bytes(part_payload):
+        data = part_payload.get('body', {}).get('data', '')
+        if not data:
+            return ""
+        raw_bytes = base64.urlsafe_b64decode(data)
+        # Quoted-Printable等のエンコーディング判定
+        headers = {h['name'].lower(): h['value'].lower() for h in part_payload.get('headers', [])}
+        cte = headers.get('content-transfer-encoding', '')
+        if 'quoted-printable' in cte:
+            import quopri
+            raw_bytes = quopri.decodestring(raw_bytes)
+        return raw_bytes.decode('utf-8', errors='replace')
+
     def extract_parts(part_payload):
         nonlocal plain_text, html_text
         mime_type = part_payload.get('mimeType', '')
         if 'parts' in part_payload:
-            for p in part_payload['parts']: extract_parts(p)
+            for p in part_payload['parts']:
+                extract_parts(p)
         else:
-            data = part_payload.get('body', {}).get('data', '')
-            if data:
-                decoded = base64.urlsafe_b64decode(data).decode('utf-8', errors='ignore')
-                if mime_type == 'text/plain' and not plain_text: plain_text = decoded
-                elif mime_type == 'text/html' and not html_text: html_text = decoded
+            decoded = decode_part_bytes(part_payload)
+            if decoded:
+                if mime_type == 'text/plain' and not plain_text:
+                    plain_text = decoded
+                elif mime_type == 'text/html' and not html_text:
+                    html_text = decoded
+
     extract_parts(payload)
-    body = plain_text if plain_text else html_text
-    return body.replace('=\r\n', ' ').replace('=\n', ' ')
+    # プレーンテキストが取れていれば最優先で使用（HTMLタグやエンティティの干渉を防ぐ）
+    return plain_text if plain_text else html_text
 
 def fetch_hennge_details(service, processed_label_id):
     url, subject_text = None, ""
@@ -571,7 +583,6 @@ def fetch_hennge_details(service, processed_label_id):
 
         log_flush(f"🔗 取得したダウンロードURL: {url}")
 
-        # 修正点1: JST基準かつ前後1日の余裕を持たせて日付跨ぎ・UTCズレを防止
         url_dt = datetime.datetime.fromtimestamp(url_msg_timestamp, JST)
         after_date = (url_dt - datetime.timedelta(days=1)).strftime('%Y/%m/%d')
         before_date = (url_dt + datetime.timedelta(days=2)).strftime('%Y/%m/%d')
@@ -586,32 +597,35 @@ def fetch_hennge_details(service, processed_label_id):
         for m in results_pass.get('messages', []):
             msg = service.users().messages().get(userId='me', id=m['id']).execute()
             headers = {h['name'].lower(): h['value'] for h in msg['payload'].get('headers', [])}
+            p_subj = headers.get('subject', '')
             p_timestamp = int(msg.get('internalDate', 0)) / 1000
             time_diff = abs(p_timestamp - url_msg_timestamp)
             if time_diff > 7200 and m['id'] != url_msg_id:
                 continue
 
             raw_body = get_email_body(msg['payload'])
-            # 修正点2: ブロック/改行系HTMLタグを改行に戻してからタグ除去し、html.unescapeで &amp; 等を復元
             text_with_newlines = re.sub(r'<(?:br|p|div|tr|li)[^>]*>', '\n', raw_body, flags=re.IGNORECASE)
             no_tags = re.sub(r'<[^>]+>', '', text_with_newlines)
             clean_body_pass = html.unescape(no_tags).replace('\r\n', '\n').replace('\r', '\n')
 
-            # 修正点3: 改行を挟むパスワードおよび記号(&, |, ?等)を含む8〜24文字に柔軟対応
             pat = r'(?:ファイルダウンロードパスワード|ファイルパスワード|ダウンロードパスワード|パスワード|Password)\s*[:：]\s*([^\s]{8,24})'
 
             for match_item in re.finditer(pat, clean_body_pass, re.IGNORECASE):
                 c_val = match_item.group(1).strip()
-                if not any(w in c_val.lower() for w in ["password", "japanese", "english", "hennge", "transfer", "http", "https", "____", "----"]):
-                    candidates.append((time_diff, c_val, headers.get('subject', ''), headers.get('date', ''), m['id'], time_diff))
+                if any(w in c_val.lower() for w in ["password", "japanese", "english", "hennge", "transfer", "http", "https", "____", "----"]):
+                    continue
+                # 「ファイルダウンロードパスワード」や件名に「パスワード」を含むメールを最優先（スコア0）にする
+                priority = 0 if ("パスワード" in p_subj or "ファイルダウンロードパスワード" in clean_body_pass) else 1
+                candidates.append((priority, time_diff, c_val, p_subj, headers.get('date', ''), m['id'], time_diff))
 
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: (x[0], x[1]))
         unique_candidates = []
         seen_pw = set()
         for c_item in candidates:
-            if c_item[1] not in seen_pw:
-                seen_pw.add(c_item[1])
-                unique_candidates.append(c_item)
+            if c_item[2] not in seen_pw:
+                seen_pw.add(c_item[2])
+                # download_from_hennge側のタプル構造 (score, cand_password, p_subj, p_date, p_msg_id, t_diff) に合わせる
+                unique_candidates.append((c_item[1], c_item[2], c_item[3], c_item[4], c_item[5], c_item[6]))
 
         log_flush(f"🔑 抽出したパスワード候補 ({len(unique_candidates)}件): {[c[1] for c in unique_candidates]}")
         return url, unique_candidates, subject_text, url_msg_id, email_info
