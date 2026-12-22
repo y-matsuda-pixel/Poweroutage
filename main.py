@@ -815,6 +815,44 @@ def _norm_text(s):
     return re.sub(r'\s+', ' ', s).strip()
 
 def detect_column_bounds_from_words(words):
+    hdr_words = [w for w in words if 70.0 <= w['top'] <= 88.0]
+    anchors = {}
+    for w in hdr_words:
+        txt = unicodedata.normalize('NFKC', w['text']).replace(' ', '')
+        if '物件名' in txt:
+            anchors.setdefault('prop', []).append(w['x0'])
+        elif '部屋番号' in txt or '部番号' in txt:
+            anchors.setdefault('room', []).append(w['x0'])
+        elif '請求先' in txt:
+            anchors.setdefault('bill', []).append(w['x0'])
+        elif '名前' in txt or 'カナ' in txt:
+            anchors.setdefault('kana', []).append(w['x0'])
+        elif '物件住所' in txt:
+            anchors.setdefault('addr', []).append(w['x0'])
+        elif '管理員' in txt or '在籍' in txt or '訪問' in txt:
+            anchors.setdefault('mgr', []).append(w['x0'])
+        elif txt == 'AL' or '解除' in txt:
+            anchors.setdefault('al', []).append(w['x0'])
+        elif '備考' in txt:
+            anchors.setdefault('rem', []).append(w['x0'])
+
+    if {'prop', 'room', 'addr'}.issubset(anchors.keys()):
+        room_x = min(anchors['room'])
+        addr_x = min(anchors['addr'])
+        mgr_x = min(anchors['mgr']) if 'mgr' in anchors else 555.0
+        al_x = min(anchors['al']) if 'al' in anchors else 625.0
+        rem_x = min(anchors['rem']) if 'rem' in anchors else 675.0
+        room_hi = min(anchors['bill']) - 8.0 if 'bill' in anchors else room_x + 35.0
+        addr_lo = max(addr_x - 12.0, 425.0)
+        return {
+            'prop': (105.0, room_x - 20.0),
+            'room': (room_x - 20.0, room_hi),
+            'addr': (addr_lo, mgr_x - 15.0),
+            'mgr': (mgr_x - 15.0, al_x - 8.0),
+            'al': (al_x - 8.0, rem_x - 8.0),
+            'rem': (rem_x - 8.0, 842.0),
+        }
+
     header_tokens = []
     for w in words:
         key = identify_column_key(w['text'])
@@ -863,8 +901,8 @@ def detect_column_bounds_from_words(words):
 def process_pdf_data(pdf_path):
     extracted_data = []
     stop_count, recovery_count = 0, 0
-    mid_re = re.compile(r'^(?:MS-\d+-\d+|T-\d+-\d+|S\d{6,}|A\d{2}[A-Z0-9]+|\d+-\d{3,4}|\d{3,4})$')
-    phone_tails = {'0057', '006-020', '020', '559', '997-'}
+    mid_re = re.compile(r'^(?:MSE-\d+-\d+|MS-\d+-\d+|T-\d+-\d+|S\d{6,}|A\d{2}[A-Z0-9]+|\d+-[A-Z0-9-]+|\d+-\d{3,4}|\d{3,4})$')
+    phone_tails = {'0057', '006-020', '020', '559', '997-', '926-055'}
 
     with pdfplumber.open(pdf_path) as pdf:
         for page_idx, page in enumerate(pdf.pages):
@@ -893,9 +931,9 @@ def process_pdf_data(pdf_path):
 
             sections = []
             for ln in lines:
-                ln_txt = "".join(w['text'] for w in sorted(ln, key=lambda x: x['x0']))
-                if any(k in ln_txt for k in ['レジル：', 'ESPレジル：', '旧NTT-AE：', '旧オリックス：', 'ENTT-AE：', 'BNTT-AE：']):
-                    kind = 'NP' if 'オリックス' in ln_txt else 'レジル'
+                ln_txt = unicodedata.normalize('NFKC', "".join(w['text'] for w in sorted(ln, key=lambda x: x['x0'])))
+                if any(k in ln_txt for k in ['レジル:', 'ESPレジル:', '旧NTT-AE:', '旧オリックス:', '旧Eハウス:', 'ENTT-AE:', 'BNTT-AE:']):
+                    kind = 'NP' if any(k in ln_txt for k in ['オリックス', 'Eハウス', 'NP']) else 'レジル'
                     sections.append((ln[0]['top'], kind))
             sections.sort(key=lambda x: x[0])
 
@@ -903,11 +941,12 @@ def process_pdf_data(pdf_path):
             for ln in lines:
                 ln_sorted = sorted(ln, key=lambda x: x['x0'])
                 first_w = ln_sorted[0]
-                if first_w['x0'] < 95 and mid_re.match(first_w['text']) and first_w['text'] not in phone_tails:
-                    full_txt = " ".join(w['text'] for w in ln_sorted)
-                    if '：' in full_txt and first_w['x0'] < 70 and len(ln_sorted) == 1:
+                first_txt = unicodedata.normalize('NFKC', first_w['text']).strip()
+                if first_w['x0'] < 105 and mid_re.match(first_txt) and first_txt not in phone_tails:
+                    full_txt = unicodedata.normalize('NFKC', " ".join(w['text'] for w in ln_sorted))
+                    if ':' in full_txt and first_w['x0'] < 75 and len(ln_sorted) <= 2:
                         continue
-                    mid_entries.append({'mid': first_w['text'], 'top': first_w['top']})
+                    mid_entries.append({'mid': first_txt, 'top': first_w['top']})
             mid_entries.sort(key=lambda x: x['top'])
 
             if not mid_entries:
@@ -957,6 +996,7 @@ def process_pdf_data(pdf_path):
 
                 mgr_val = _norm_text(" ".join(w['text'] for w in sorted(mgr_words, key=lambda x: (x['top'], x['x0']))))
                 mgr_val = re.sub(r'^(?:要|訪問|投函)\s*', '', mgr_val)
+                mgr_val = re.sub(r'\s+', '', mgr_val) if re.search(r'\d+\s*時', mgr_val) else mgr_val
 
                 al_raw = _norm_text(" ".join(w['text'] for w in sorted(al_words, key=lambda x: (x['top'], x['x0']))))
                 al_val = '有' if ('あり' in al_raw or '有' in al_raw) else ('無' if ('なし' in al_raw or '無' in al_raw) else '')
@@ -967,7 +1007,10 @@ def process_pdf_data(pdf_path):
 
                 if '文書投函' in mgr_val or '文書投函' in rem_val:
                     action_status = '文書投函'
-                elif ('復旧' in rem_val or '復旧' in mgr_val) and '復旧費' not in rem_val:
+                elif (
+                    ('復旧' in rem_val or '復旧' in mgr_val or '電気料金' in rem_val or '復旧費用' in rem_val)
+                    and '復旧費' not in rem_val
+                ) or ('電気料金' in rem_val and '復旧費用' in rem_val):
                     action_status = '復旧'
                 else:
                     action_status = '停止'
