@@ -2,36 +2,80 @@ name: 15分毎のWeb自動化処理
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '*/15 * * * *'
+
+concurrency:
+  group: poweroutage-automation
+  cancel-in-progress: false
 
 jobs:
   run-script:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: リポジトリのチェックアウト
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Python環境のセットアップ
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+          cache: 'pip'
 
       - name: Chromeブラウザのインストール
         run: |
-          sudo apt-get update
-          sudo apt-get install -y wget curl unzip
-          wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-          sudo dpkg -i google-chrome-stable_current_amd64.deb || sudo apt-get install -f -y
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends wget curl unzip ca-certificates fonts-noto-cjk
+          curl -fsSL -o /tmp/google-chrome-stable_current_amd64.deb \
+            https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo dpkg -i /tmp/google-chrome-stable_current_amd64.deb || sudo apt-get install -f -y
+          rm -f /tmp/google-chrome-stable_current_amd64.deb
+          google-chrome --version
 
       - name: 依存ライブラリのインストール
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Gmail認証ファイルの生成
+        env:
+          GMAIL_CREDENTIALS_JSON: ${{ secrets.GMAIL_CREDENTIALS_JSON }}
+          GMAIL_TOKEN_JSON: ${{ secrets.GMAIL_TOKEN_JSON }}
         run: |
-          echo '${{ secrets.GMAIL_CREDENTIALS_JSON }}' > credentials.json
-          echo '${{ secrets.GMAIL_TOKEN_JSON }}' > token.json
+          set -euo pipefail
+          python - <<'EOF'
+          import json
+          import os
+          from pathlib import Path
+
+          specs = [
+              ("GMAIL_CREDENTIALS_JSON", "credentials.json"),
+              ("GMAIL_TOKEN_JSON", "token.json"),
+          ]
+          for env_name, filename in specs:
+              raw = os.environ.get(env_name, "").strip()
+              if not raw:
+                  raise RuntimeError(f"Secret {env_name} が空または未設定です。")
+              try:
+                  parsed = json.loads(raw)
+              except json.JSONDecodeError as e:
+                  raise RuntimeError(f"Secret {env_name} のJSON形式が不正です: {e}") from e
+              Path(filename).write_text(
+                  json.dumps(parsed, ensure_ascii=False, indent=2),
+                  encoding="utf-8",
+              )
+              print(f"Generated {filename} ({len(raw)} chars)")
+          EOF
 
       - name: 自動化スクリプト実行
         env:
@@ -42,12 +86,21 @@ jobs:
           LARK_WEBHOOK_URL: ${{ secrets.LARK_WEBHOOK_URL }}
           LARK_WIKI_TOKEN: ${{ secrets.LARK_WIKI_TOKEN }}
           DEFAULT_SHEET_ID: ${{ secrets.DEFAULT_SHEET_ID }}
+          PYTHONUNBUFFERED: "1"
         run: |
-          echo "=== YAML直接出力: バージョン強制確認 ==="
-          echo "=== Githubの記憶を消去し、最新コードを強制取得します ==="
-          git fetch origin main
-          git reset --hard origin/main
-          echo "=== 取得した main.py の冒頭を確認 ==="
+          set -euo pipefail
+          echo "=== main.py の冒頭を確認 ==="
           head -n 20 main.py
           echo "=== プログラム実行開始 ==="
           python main.py
+
+      - name: ログ・出力CSVの保存
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: poweroutage-outputs-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            output_*.csv
+            log/*.log
+            processed/*.csv
