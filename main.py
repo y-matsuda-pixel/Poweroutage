@@ -1228,32 +1228,7 @@ if __name__ == '__main__':
                 raise RuntimeError(err_msg)
 
             shutil.move(str(unique_csv_path), PROCESSED_DIR / f"output_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}.csv")
-            os.remove(file_path)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-            
+            os.remove(file_path)          
             display_name = f"{p_name}" if p_count == 1 else f"{p_name}  外 ({p_count}件)"
             success_items.append({"name": display_name, "region": detected_region})
         except Exception as e:
