@@ -823,7 +823,6 @@ def detect_column_bounds_from_words(words):
     if not header_tokens:
         return None
 
-    # ヘッダー行（MIDや物件名を含む行）のtopを基準にする
     mid_tops = [t[0] for t in header_tokens if t[3] == 'MID']
     if not mid_tops:
         return None
@@ -841,20 +840,24 @@ def detect_column_bounds_from_words(words):
     if not required.issubset(by_key.keys()):
         return None
 
-    def range_for(key, default_lo, default_hi):
-        if key not in by_key:
-            return (default_lo, default_hi)
-        lo = by_key[key][0] - 18.0
-        hi = by_key[key][1] + 25.0
+    centers = {k: (v[0] + v[1]) / 2.0 for k, v in by_key.items()}
+    ordered_keys = [k for k, _ in sorted(centers.items(), key=lambda kv: kv[1])]
+
+    def mid_bounds(key, fallback_lo, fallback_hi):
+        if key not in centers:
+            return (fallback_lo, fallback_hi)
+        idx = ordered_keys.index(key)
+        lo = (centers[ordered_keys[idx - 1]] + centers[key]) / 2.0 if idx > 0 else fallback_lo
+        hi = (centers[key] + centers[ordered_keys[idx + 1]]) / 2.0 if idx + 1 < len(ordered_keys) else fallback_hi
         return (lo, hi)
 
     return {
-        'prop': range_for('物件名', 110, 225),
-        'room': range_for('部屋番号', 225, 285),
-        'addr': range_for('住所', 435, 560),
-        'mgr': range_for('管理人', 560, 632),
-        'al': range_for('AL', 632, 680),
-        'rem': range_for('備考', 680, 800),
+        'prop': mid_bounds('物件名', 105, 220),
+        'room': mid_bounds('部屋番号', 220, 280),
+        'addr': mid_bounds('住所', 425, 550),
+        'mgr': mid_bounds('管理人', 550, 630),
+        'al': mid_bounds('AL', 630, 680),
+        'rem': mid_bounds('備考', 680, 842),
     }
 
 def process_pdf_data(pdf_path):
@@ -872,12 +875,12 @@ def process_pdf_data(pdf_path):
             bounds = detect_column_bounds_from_words(words)
             if bounds is None:
                 bounds = {
-                    'prop': (110, 225),
-                    'room': (225, 285),
-                    'addr': (435, 560),
-                    'mgr': (560, 632),
-                    'al': (632, 680),
-                    'rem': (680, 800),
+                    'prop': (105, 220),
+                    'room': (220, 280),
+                    'addr': (425, 550),
+                    'mgr': (550, 630),
+                    'al': (630, 680),
+                    'rem': (680, 842),
                 }
 
             sorted_w = sorted(words, key=lambda w: (w['top'], w['x0']))
@@ -941,7 +944,10 @@ def process_pdf_data(pdf_path):
                     prop_name = _norm_text("".join(prop_parts))
                 prop_name = re.sub(r'^[「『"\'\s]+|[」』"\'\s]+$', '', prop_name)
 
-                room_val = _norm_text("".join(w['text'] for w in sorted(room_words, key=lambda x: (x['top'], x['x0']))))
+                near_room_words = [w for w in room_words if abs(w['top'] - top_y) <= 8.0] or room_words
+                room_val = _norm_text("".join(w['text'] for w in sorted(near_room_words, key=lambda x: (x['top'], x['x0']))))
+                if not room_val and re.fullmatch(r'\d{2,4}', me['mid']):
+                    room_val = me['mid']
 
                 addr_raw = _norm_text(" ".join(w['text'] for w in sorted(addr_words, key=lambda x: (x['top'], x['x0']))))
                 addr_val = re.sub(r'^\s*0+\s*', '', addr_raw)
@@ -957,6 +963,7 @@ def process_pdf_data(pdf_path):
 
                 rem_val = _norm_text("".join(w['text'] for w in sorted(rem_words, key=lambda x: (x['top'], x['x0']))))
                 rem_val = re.sub(r'■+', '■', rem_val).strip('■ ')
+                rem_val = re.sub(r'^「+', '', rem_val)
 
                 if '文書投函' in mgr_val or '文書投函' in rem_val:
                     action_status = '文書投函'
@@ -1104,11 +1111,19 @@ def create_output_csv(extracted_data, stop_count, recovery_count):
         row_dict['物件住所'] = d['住所']
         row_dict['工事会社'] = FIXED_COMPANY_NAME
         row_dict['作業日'] = get_next_business_day().strftime('%Y/%m/%d')
-        row_dict['メーター番号'] = f"{d['ＭＩＤ']}-{d['部屋番号']}" if d['物件種別'] == 'レジル' else d['ＭＩＤ']
+        row_dict['メーター番号'] = (
+            f"{d['ＭＩＤ']}-{d['部屋番号']}"
+            if d['物件種別'] == 'レジル' and d['ＭＩＤ'] != d['部屋番号']
+            else d['ＭＩＤ']
+        )
         row_dict['管理人駐在時間'] = d['管理人']
         row_dict['オートロックの有無'] = d['AL']
         row_dict['ステータス'] = '出向前'
-        for c in ['腕章は携帯しているか', '入館方法', 'スキルレススイッチの有無', '脚立の必要有無', 'パネルの有無', '鍵の必要有無', '【退館前】撮影写真に不備はないか', '【退館前】ゴミ・忘れものはしていないか']:
+        for c in [
+            '腕章は携帯しているか', '入館方法', 'スキルレススイッチの有無', '脚立の必要有無',
+            'パネルの有無', '鍵の必要有無', '【退館前】撮影写真に不備はないか',
+            '【退館前】ゴミ・忘れものはしていないか'
+        ]:
             row_dict[c] = '選択してください'
         row_dict[REMARK_COL_2] = d['備考']
         final_rows.append(row_dict)
@@ -1116,8 +1131,8 @@ def create_output_csv(extracted_data, stop_count, recovery_count):
     df_final = pd.DataFrame(final_rows, columns=ALL_HEADERS)
     unique_csv_path = OUTPUT_CSV_PATH.parent / f"output_{datetime.datetime.now().strftime('%H%M%S')}.csv"
     df_final.to_csv(unique_csv_path, index=False, encoding='utf-8-sig')
-    first_address = extracted_data[0]['住所'] if extracted_data else ""
-    first_name = extracted_data[0]['物件名'] if extracted_data else "対象データ"
+    first_address = next((d['住所'] for d in extracted_data if d.get('住所')), "")
+    first_name = next((d['物件名'] for d in extracted_data if d.get('物件名')), "対象データ")
     return first_name, len(df_final), stop_count, recovery_count, first_address, unique_csv_path, extracted_data
 
 def wait_for_blas_import_result(driver, max_wait=30):
