@@ -77,6 +77,30 @@ jobs:
               print(f"Generated {filename} ({len(raw)} chars)")
           EOF
 
+      - name: token.json 診断
+        run: |
+          python - <<'EOF'
+          import json
+          from pathlib import Path
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+
+          p = Path("token.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          print("token keys:", sorted(data.keys()))
+          print("has refresh_token:", bool(data.get("refresh_token")), "scopes:", data.get("scopes"))
+
+          scopes = ['https://www.googleapis.com/auth/gmail.modify']
+          creds = Credentials.from_authorized_user_file(str(p), scopes)
+          print("before refresh valid:", creds.valid, "expired:", creds.expired)
+          if creds.expired and creds.refresh_token:
+              try:
+                  creds.refresh(Request())
+                  print("after refresh valid:", creds.valid)
+              except Exception as e:
+                  print("REFRESH ERROR:", type(e).__name__, e)
+          EOF
+
       - name: 自動化スクリプト実行
         env:
           BASIS_USERNAME: ${{ secrets.BASIS_USERNAME }}
