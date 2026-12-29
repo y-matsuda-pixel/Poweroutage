@@ -79,6 +79,7 @@ jobs:
 
       - name: token.json 診断
         run: |
+          set -euo pipefail
           python - <<'EOF'
           import json
           from pathlib import Path
@@ -94,11 +95,9 @@ jobs:
           creds = Credentials.from_authorized_user_file(str(p), scopes)
           print("before refresh valid:", creds.valid, "expired:", creds.expired)
           if creds.expired and creds.refresh_token:
-              try:
-                  creds.refresh(Request())
-                  print("after refresh valid:", creds.valid)
-              except Exception as e:
-                  print("REFRESH ERROR:", type(e).__name__, e)
+              creds.refresh(Request())
+              p.write_text(creds.to_json(), encoding="utf-8")
+              print("after refresh valid:", creds.valid)
           EOF
 
       - name: 自動化スクリプト実行
@@ -111,6 +110,8 @@ jobs:
           LARK_WIKI_TOKEN: ${{ secrets.LARK_WIKI_TOKEN }}
           DEFAULT_SHEET_ID: ${{ secrets.DEFAULT_SHEET_ID }}
           PYTHONUNBUFFERED: "1"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ENABLE_AI_PDF_EXTRACTION: "true"
         run: |
           set -euo pipefail
           echo "=== main.py の冒頭を確認 ==="
