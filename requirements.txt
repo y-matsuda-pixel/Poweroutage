@@ -3,8 +3,10 @@ selenium
 webdriver-manager
 requests
 pdfplumber
+Pillow
 openpyxl
 google-api-python-client
+google-auth
 google-auth-httplib2
 google-auth-oauthlib
 jpholiday
