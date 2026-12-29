@@ -1,54 +1,61 @@
 # coding: utf-8
-import email
-from email import policy
+import base64
+import datetime
+from datetime import timezone, timedelta
+import glob
 import html
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
 import sys
+import time
+import unicodedata
+import zipfile
+
 import pandas as pd
+import pdfplumber
+import requests
 from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
-import time
-import os
-import shutil
-import datetime
-from datetime import timezone, timedelta
-import logging
-import requests
-from pathlib import Path
-import re
-import glob
-import base64
-import zipfile
-import unicodedata
-
-# PDF解析用ライブラリ
-import pdfplumber
-from pdfminer.high_level import extract_pages
-from pdfminer.layout import LTTextContainer
 
 # Gmail API用ライブラリ
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 print("==========================================", flush=True)
-print("=== PERFECT_CODE_VERSION_V23_HARDENED ===", flush=True)
+print("=== PERFECT_CODE_VERSION_V24_AI_FIRST ===", flush=True)
 print("==========================================", flush=True)
 
 # --- 日本時間(JST)の設定 ---
 JST = timezone(timedelta(hours=9))
-def jst_now(): return datetime.datetime.now(JST)
+
+
+def jst_now():
+    return datetime.datetime.now(JST)
+
 
 # --- 設定情報 ---
 BASIS_USERNAME = os.getenv('BASIS_USERNAME', '')
 BASIS_PASSWORD = os.getenv('BASIS_PASSWORD', '')
-LARK_WEBHOOK_URL = os.getenv('LARK_WEBHOOK_URL', "https://open.larksuite.com/open-apis/bot/v2/hook/3827abd3-eb1b-41b3-8df3-e920884d2d30")
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '').strip()
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash').strip()
+ENABLE_AI_PDF_EXTRACTION = os.getenv('ENABLE_AI_PDF_EXTRACTION', 'true').lower() in ('1', 'true', 'yes', 'on')
+
+LARK_WEBHOOK_URL = os.getenv(
+    'LARK_WEBHOOK_URL',
+    "https://open.larksuite.com/open-apis/bot/v2/hook/3827abd3-eb1b-41b3-8df3-e920884d2d30"
+)
 
 # Lark API 認証情報
 LARK_APP_ID = os.getenv('LARK_APP_ID', "cli_aac716ae45b81e14")
@@ -111,9 +118,11 @@ COLUMN_ALIASES = {
     '備考': ['備考', 'メモ', '注意事項', '#ref!']
 }
 
+
 def log_flush(msg, level=logging.INFO):
     logging.log(level, msg)
     sys.stdout.flush()
+
 
 def get_chrome_options():
     options = Options()
@@ -122,7 +131,10 @@ def get_chrome_options():
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
     options.add_argument("--window-size=1920,1080")
-    options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+    options.add_argument(
+        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    )
     prefs = {
         "download.default_directory": str(DOWNLOAD_DIR),
         "download.prompt_for_download": False,
@@ -132,6 +144,7 @@ def get_chrome_options():
     }
     options.add_experimental_option("prefs", prefs)
     return options
+
 
 def set_input_react(driver, el, val):
     try:
@@ -152,6 +165,12 @@ def set_input_react(driver, el, val):
     """, el, val)
     time.sleep(0.2)
 
+
+def _norm_text(s):
+    s = unicodedata.normalize('NFKC', s or '')
+    return re.sub(r'\s+', ' ', s).strip()
+
+
 def identify_column_key(text):
     txt_clean = unicodedata.normalize('NFKC', text or '').lower()
     txt_clean = txt_clean.replace(' ', '').replace('\u3000', '').replace('\n', '')
@@ -165,19 +184,6 @@ def identify_column_key(text):
                 best_match_key = std_key
     return best_match_key
 
-def is_address_text_strict(txt):
-    txt_clean = re.sub(r'^\s*0\s*', '', (txt or '').strip())
-    if re.search(r'\d+:\d+', txt_clean) or re.search(r'\d+：\d+', txt_clean):
-        return False
-    all_prefs = KANTO_PREFS + KANSAI_PREFS + ['東京都', '大阪府', '京都府', '兵庫県', '埼玉県', '千葉県', '神奈川県']
-    if any(p in txt_clean for p in all_prefs):
-        return True
-    if any(c in txt_clean for c in KANTO_CITIES + KANSAI_CITIES):
-        return True
-    if re.search(r'[一-龠]{2,3}[都道府県]', txt_clean) or re.search(r'\d+丁目|\d+番地|\d+-\d+', txt_clean):
-        if not re.match(r'^\d+$', txt_clean) and not re.match(r'^[A-Za-z0-9-]+$', txt_clean):
-            return True
-    return False
 
 def get_region_from_single_address(address):
     if not address:
@@ -194,6 +200,7 @@ def get_region_from_single_address(address):
     if any(city in address for city in KANTO_CITIES):
         return "関東"
     return "不明"
+
 
 def get_region_from_info(filename, address, extracted_data=None):
     filename_lower = (filename or "").lower()
@@ -222,6 +229,7 @@ def get_region_from_info(filename, address, extracted_data=None):
         return f"その他（{match.group(1).strip()}）"
     return "不明"
 
+
 def get_lark_tenant_access_token():
     url = "https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal"
     headers = {"Content-Type": "application/json; charset=utf-8"}
@@ -235,6 +243,7 @@ def get_lark_tenant_access_token():
     except Exception as e:
         log_flush(f"Lark API接続エラー: {e}", logging.ERROR)
     return None
+
 
 def get_spreadsheet_token(tenant_token):
     url = f"https://open.larksuite.com/open-apis/wiki/v2/nodes/get_node?token={LARK_WIKI_TOKEN}"
@@ -252,6 +261,7 @@ def get_spreadsheet_token(tenant_token):
         log_flush(f"Wikiトークン変換例外: {e}", logging.ERROR)
     return LARK_WIKI_TOKEN
 
+
 def sanitize_email_body_for_lark(raw_body, max_len=15000):
     if not raw_body:
         return ""
@@ -262,6 +272,7 @@ def sanitize_email_body_for_lark(raw_body, max_len=15000):
     if len(text) > max_len:
         text = text[:max_len] + "\n...(省略)"
     return text
+
 
 def write_email_to_lark_sheet(email_info):
     if not email_info:
@@ -327,6 +338,7 @@ def write_email_to_lark_sheet(email_info):
         log_flush(f"📧 Lark [復旧依頼メール] (行{target_row}) にメール情報を転記完了: {email_info.get('subject', '')}")
     except Exception as e:
         log_flush(f"Larkメールシート書き込み例外: {e}", logging.ERROR)
+
 
 def write_to_lark_sheet(extracted_data, detected_region):
     tenant_token = get_lark_tenant_access_token()
@@ -419,6 +431,7 @@ def write_to_lark_sheet(extracted_data, detected_region):
         except Exception as e:
             log_flush(f"Larkシート復旧書き込み例外: {e}", logging.ERROR)
 
+
 def send_combined_lark_report(success_list, failure_list):
     if not LARK_WEBHOOK_URL or (not success_list and not failure_list):
         return
@@ -471,6 +484,7 @@ def send_combined_lark_report(success_list, failure_list):
     except Exception as e:
         log_flush(f"Lark通知送信エラー: {e}", logging.ERROR)
 
+
 def get_next_business_day():
     next_day = datetime.date.today() + datetime.timedelta(days=1)
     try:
@@ -481,6 +495,7 @@ def get_next_business_day():
         while next_day.weekday() >= 5:
             next_day += datetime.timedelta(days=1)
     return next_day
+
 
 def get_gmail_service():
     creds = None
@@ -499,6 +514,7 @@ def get_gmail_service():
         raise RuntimeError("Gmail認証トークン(token.json)が無効または存在しません。")
     return build('gmail', 'v1', credentials=creds, cache_discovery=False)
 
+
 def get_or_create_processed_label_id(service, label_name="処理済み"):
     try:
         results = service.users().labels().list(userId='me').execute()
@@ -508,6 +524,7 @@ def get_or_create_processed_label_id(service, label_name="処理済み"):
         return service.users().labels().create(userId='me', body={'name': label_name}).execute()['id']
     except Exception:
         return None
+
 
 def add_processed_label(service, msg_ids, label_id):
     if not label_id:
@@ -520,6 +537,7 @@ def add_processed_label(service, msg_ids, label_id):
         log_flush(f"🏷️ 処理済みラベルを付与しました (対象: {len(valid_ids)}件)")
     except Exception as e:
         log_flush(f"ラベル付与失敗: {e}", logging.WARNING)
+
 
 def get_email_body(payload):
     plain_text, html_text = "", ""
@@ -552,6 +570,7 @@ def get_email_body(payload):
     extract_parts(payload)
     return plain_text if plain_text else html_text
 
+
 def fetch_hennge_details(service, processed_label_id):
     url, subject_text = None, ""
     url_msg_id, url_msg_timestamp, url_from = None, 0, ""
@@ -572,7 +591,10 @@ def fetch_hennge_details(service, processed_label_id):
                 continue
             body = get_email_body(msg['payload'])
             clean_body = html.unescape(re.sub(r'<[^>]+>', ' ', body)).replace('\r\n', ' ').replace('\n', ' ')
-            url_match = re.search(r"https://[a-zA-Z0-9.-]*transfer\.hennge\.com/[a-zA-Z0-9_.~!*();:@&=+$,/?%#-]+", clean_body)
+            url_match = re.search(
+                r"https://[a-zA-Z0-9.-]*transfer\.hennge\.com/[a-zA-Z0-9_.~!*();:@&=+$,/?%#-]+",
+                clean_body
+            )
             if url_match and not url:
                 url = url_match.group(0).rstrip('。、.）」】) \t\r\n').rstrip('.')
                 url_msg_id = m['id']
@@ -633,6 +655,7 @@ def fetch_hennge_details(service, processed_label_id):
         log_flush(f"Gmail API 取得エラー: {e}", logging.ERROR)
         return None, [], "", None, None
 
+
 def fetch_verification_code(service, start_timestamp, processed_label_id):
     query = '認証コード OR HENNGE OR 確認コード OR "Verification Code"'
     for attempt in range(30):
@@ -656,6 +679,7 @@ def fetch_verification_code(service, start_timestamp, processed_label_id):
         if (attempt + 1) % 5 == 0:
             log_flush(f"⏳ 認証コード待機中... ({(attempt + 1) * 3}秒経過)")
     return None, None
+
 
 def download_from_hennge(url, password_candidates, service, processed_label_id):
     log_flush(f"🌐 HENNGEへアクセス開始 URL: {url}")
@@ -683,7 +707,10 @@ def download_from_hennge(url, password_candidates, service, processed_label_id):
         successful_password, successful_pass_msg_id = None, None
         email_input = None
         try:
-            email_input = driver.find_element(By.XPATH, "//input[@type='email' or contains(@placeholder, 'メールアドレス') or contains(@placeholder, 'Email') or contains(@name, 'email')]")
+            email_input = driver.find_element(
+                By.XPATH,
+                "//input[@type='email' or contains(@placeholder, 'メールアドレス') or contains(@placeholder, 'Email') or contains(@name, 'email')]"
+            )
         except Exception:
             pass
 
@@ -692,7 +719,10 @@ def download_from_hennge(url, password_candidates, service, processed_label_id):
             for idx, (score, cand_password, p_subj, p_date, p_msg_id, t_diff) in enumerate(password_candidates):
                 log_flush(f"🔑 パスワード入力試行中 ({idx + 1}/{len(password_candidates)}): {cand_password}")
                 set_input_react(driver, pass_input, cand_password)
-                btns = driver.find_elements(By.XPATH, "//button[@type='submit' or contains(., 'Next') or contains(., '次へ') or contains(., '送信')] | //input[@type='submit']")
+                btns = driver.find_elements(
+                    By.XPATH,
+                    "//button[@type='submit' or contains(., 'Next') or contains(., '次へ') or contains(., '送信')] | //input[@type='submit']"
+                )
                 if btns:
                     driver.execute_script("arguments[0].click();", btns[0])
                 else:
@@ -700,7 +730,10 @@ def download_from_hennge(url, password_candidates, service, processed_label_id):
                 time.sleep(2)
                 try:
                     email_input = WebDriverWait(driver, 8).until(
-                        EC.presence_of_element_located((By.XPATH, "//input[@type='email' or contains(@placeholder, 'メールアドレス') or contains(@placeholder, 'Email') or contains(@name, 'email')]"))
+                        EC.presence_of_element_located((
+                            By.XPATH,
+                            "//input[@type='email' or contains(@placeholder, 'メールアドレス') or contains(@placeholder, 'Email') or contains(@name, 'email')]"
+                        ))
                     )
                     successful_password, successful_pass_msg_id = cand_password, p_msg_id
                     break
@@ -713,7 +746,10 @@ def download_from_hennge(url, password_candidates, service, processed_label_id):
         request_timestamp = time.time()
         step3_ready, code_input = False, None
         for _ in range(5):
-            btns = driver.find_elements(By.XPATH, "//button[@type='submit' or contains(., 'Next') or contains(., '認証コード') or contains(., '次へ') or contains(., 'Send') or contains(., '送信')] | //input[@type='submit']")
+            btns = driver.find_elements(
+                By.XPATH,
+                "//button[@type='submit' or contains(., 'Next') or contains(., '認証コード') or contains(., '次へ') or contains(., 'Send') or contains(., '送信')] | //input[@type='submit']"
+            )
             for b in btns:
                 try:
                     if b.is_displayed():
@@ -724,7 +760,10 @@ def download_from_hennge(url, password_candidates, service, processed_label_id):
             for _ in range(3):
                 time.sleep(1)
                 valid_code_inputs = [
-                    inp for inp in driver.find_elements(By.XPATH, "//input[@type='text' or @type='number' or contains(@placeholder, 'code') or contains(@placeholder, 'コード') or contains(@name, 'code')]")
+                    inp for inp in driver.find_elements(
+                        By.XPATH,
+                        "//input[@type='text' or @type='number' or contains(@placeholder, 'code') or contains(@placeholder, 'コード') or contains(@name, 'code')]"
+                    )
                     if inp != email_input and inp.is_displayed()
                 ]
                 if valid_code_inputs:
@@ -742,9 +781,17 @@ def download_from_hennge(url, password_candidates, service, processed_label_id):
             raise Exception("認証コードが取得できませんでした。")
 
         if not code_input:
-            code_input = wait.until(EC.presence_of_element_located((By.XPATH, "//input[@type='text' or @type='number' or contains(@placeholder, 'コード') or contains(@placeholder, 'code') or contains(@name, 'code')]")))
+            code_input = wait.until(
+                EC.presence_of_element_located((
+                    By.XPATH,
+                    "//input[@type='text' or @type='number' or contains(@placeholder, 'コード') or contains(@placeholder, 'code') or contains(@name, 'code')]"
+                ))
+            )
         set_input_react(driver, code_input, auth_code)
-        btns = driver.find_elements(By.XPATH, "//button[@type='submit' or contains(., '認証') or contains(., '送信') or contains(., '確認') or contains(., '次へ') or contains(., 'Next')] | //input[@type='submit']")
+        btns = driver.find_elements(
+            By.XPATH,
+            "//button[@type='submit' or contains(., '認証') or contains(., '送信') or contains(., '確認') or contains(., '次へ') or contains(., 'Next')] | //input[@type='submit']"
+        )
         if btns:
             driver.execute_script("arguments[0].click();", btns[0])
         else:
@@ -810,10 +857,132 @@ def download_from_hennge(url, password_candidates, service, processed_label_id):
         if driver:
             driver.quit()
 
-def _norm_text(s):
-    s = unicodedata.normalize('NFKC', s or '')
-    return re.sub(r'\s+', ' ', s).strip()
 
+# --- AI抽出（Gemini API）＆ 区分正規化 ---
+def _normalize_kind(raw_kind):
+    k = unicodedata.normalize('NFKC', raw_kind or '').strip()
+    if any(t in k.upper() for t in ('NP', 'オリックス', 'ハウス', 'Eハウス')):
+        return 'NP'
+    return 'レジル'
+
+
+def _normalize_al(raw_al):
+    a = unicodedata.normalize('NFKC', raw_al or '').strip()
+    if a in ('有', 'あり', '有り', '1', 'true', 'TRUE'):
+        return '有'
+    if a in ('無', 'なし', '無し', '0', 'false', 'FALSE'):
+        return '無'
+    return ''
+
+
+def _normalize_action_status(raw_status, mgr_val, rem_val):
+    status = unicodedata.normalize('NFKC', raw_status or '').strip()
+    mgr = unicodedata.normalize('NFKC', mgr_val or '')
+    rem = unicodedata.normalize('NFKC', rem_val or '')
+
+    if '文書投函' in status or '文書投函' in mgr or '文書投函' in rem:
+        return '文書投函'
+    # 「電気料金」「復旧費用」は費用目安メモのため、それだけでは復旧にしない
+    if re.search(r'復電', status) or re.search(r'復電', mgr) or re.search(r'復電', rem):
+        return '復旧'
+    if status == '復旧' and not re.search(r'(電気料金|復旧費用)', rem):
+        return '復旧'
+    return '停止'
+
+
+def _render_pdf_pages_png_b64(pdf_path, resolution=180, max_pages=10):
+    images = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages[:max_pages]:
+            img = page.to_image(resolution=resolution).original
+            buf = io.BytesIO()
+            img.save(buf, format='PNG')
+            images.append(base64.b64encode(buf.getvalue()).decode('ascii'))
+    return images
+
+
+def extract_pdf_with_gemini(pdf_path):
+    if not ENABLE_AI_PDF_EXTRACTION or not GEMINI_API_KEY:
+        return None
+
+    images = _render_pdf_pages_png_b64(pdf_path)
+    if not images:
+        return None
+
+    prompt = (
+        "あなたは電力停止訪問リストPDFの抽出アシスタントです。"
+        "画像内の全レコードを漏れなく抽出し、JSON配列のみを返してください。\n"
+        "各要素のキー:\n"
+        '["停止or復旧","物件種別","物件名","部屋番号","住所","ＭＩＤ","管理人","AL","備考"]\n'
+        "厳守ルール:\n"
+        "- 複数行に結合・折り返しされた行（物件IDが2つ並ぶ行、住所が都道府県と市区町村に分かれる行）は必ず1件ずつ分離する。\n"
+        "- 物件種別: レジル / NP（旧オリックス、旧Eハウス/旧Ｅハウス、NP系はNP、それ以外はレジル）。\n"
+        "- 停止or復旧: 備考に「電気料金」「復旧費用」が書かれていても費用目安なので復旧にせず、原則「停止」（文書投函の明記があれば「文書投函」）。\n"
+        "- 住所: 都道府県から番地まで省略せず結合（先頭の余分な0/1は除外）。\n"
+        "- AL: 有 / 無 / 空文字。\n"
+        "- 備考: 「■」の重複整理や先頭の不要な「「」除去を行い、ガス番号や注意事項は残す。\n"
+        "- 推測・創作は禁止。"
+    )
+
+    parts = [{"text": prompt}]
+    for b64 in images:
+        parts.append({"inline_data": {"mime_type": "image/png", "data": b64}})
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    res = requests.post(url, params={"key": GEMINI_API_KEY}, json=payload, timeout=60)
+    res.raise_for_status()
+    data = res.json()
+    text = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+    )
+    parsed = json.loads(text)
+    if not isinstance(parsed, list):
+        raise ValueError("Geminiの応答がJSON配列ではありません。")
+
+    rows = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        mgr_val = _norm_text(str(item.get("管理人", "")))
+        rem_val = re.sub(r'■+', '■', _norm_text(str(item.get("備考", "")))).strip('■ ')
+        rem_val = re.sub(r'^「+', '', rem_val)
+        kind = _normalize_kind(str(item.get("物件種別", "レジル")))
+        al_val = _normalize_al(str(item.get("AL", "")))
+        addr_val = re.sub(r'\s+', '', _norm_text(str(item.get("住所", ""))))
+        addr_val = re.sub(r'^[01](?=[一-龠])', '', addr_val)
+        prop_val = re.sub(r'^[「『"\'\s]+|[」』"\'\s]+$', '', _norm_text(str(item.get("物件名", ""))))
+        room_val = _norm_text(str(item.get("部屋番号", "")))
+        mid_val = _norm_text(str(item.get("ＭＩＤ", "")))
+
+        if not prop_val and not room_val and not addr_val:
+            continue
+
+        rows.append({
+            "停止or復旧": _normalize_action_status(str(item.get("停止or復旧", "停止")), mgr_val, rem_val),
+            "物件種別": kind,
+            "物件名": prop_val,
+            "部屋番号": room_val,
+            "住所": addr_val,
+            "ＭＩＤ": mid_val,
+            "管理人": mgr_val,
+            "AL": al_val,
+            "備考": rem_val,
+        })
+    return rows
+
+
+# --- フォールバック用 pdfplumber 抽出 ---
 def detect_column_bounds_from_words(words):
     hdr_words = [w for w in words if 70.0 <= w['top'] <= 88.0]
     anchors = {}
@@ -825,8 +994,6 @@ def detect_column_bounds_from_words(words):
             anchors.setdefault('room', []).append(w['x0'])
         elif '請求先' in txt:
             anchors.setdefault('bill', []).append(w['x0'])
-        elif '名前' in txt or 'カナ' in txt:
-            anchors.setdefault('kana', []).append(w['x0'])
         elif '物件住所' in txt:
             anchors.setdefault('addr', []).append(w['x0'])
         elif '管理員' in txt or '在籍' in txt or '訪問' in txt:
@@ -836,91 +1003,33 @@ def detect_column_bounds_from_words(words):
         elif '備考' in txt:
             anchors.setdefault('rem', []).append(w['x0'])
 
-    if {'prop', 'room', 'addr'}.issubset(anchors.keys()):
-        room_x = min(anchors['room'])
-        addr_x = min(anchors['addr'])
-        mgr_x = min(anchors['mgr']) if 'mgr' in anchors else 555.0
-        al_x = min(anchors['al']) if 'al' in anchors else 625.0
-        rem_x = min(anchors['rem']) if 'rem' in anchors else 675.0
-        room_hi = min(anchors['bill']) - 8.0 if 'bill' in anchors else room_x + 35.0
-        addr_lo = max(addr_x - 12.0, 425.0)
-        return {
-            'prop': (105.0, room_x - 20.0),
-            'room': (room_x - 20.0, room_hi),
-            'addr': (addr_lo, mgr_x - 15.0),
-            'mgr': (mgr_x - 15.0, al_x - 8.0),
-            'al': (al_x - 8.0, rem_x - 8.0),
-            'rem': (rem_x - 8.0, 842.0),
-        }
-
-    header_tokens = []
-    for w in words:
-        key = identify_column_key(w['text'])
-        if key != 'IGNORE':
-            header_tokens.append((w['top'], w['x0'], w['x1'], key))
-    if not header_tokens:
-        return None
-
-    mid_tops = [t[0] for t in header_tokens if t[3] == 'MID']
-    if not mid_tops:
-        return None
-    ref_top = mid_tops[0]
-    row_hdrs = [t for t in header_tokens if abs(t[0] - ref_top) <= 15.0]
-    by_key = {}
-    for _, x0, x1, key in row_hdrs:
-        if key not in by_key:
-            by_key[key] = [x0, x1]
-        else:
-            by_key[key][0] = min(by_key[key][0], x0)
-            by_key[key][1] = max(by_key[key][1], x1)
-
-    required = {'MID', '物件名', '部屋番号', '住所'}
-    if not required.issubset(by_key.keys()):
-        return None
-
-    centers = {k: (v[0] + v[1]) / 2.0 for k, v in by_key.items()}
-    ordered_keys = [k for k, _ in sorted(centers.items(), key=lambda kv: kv[1])]
-
-    def mid_bounds(key, fallback_lo, fallback_hi):
-        if key not in centers:
-            return (fallback_lo, fallback_hi)
-        idx = ordered_keys.index(key)
-        lo = (centers[ordered_keys[idx - 1]] + centers[key]) / 2.0 if idx > 0 else fallback_lo
-        hi = (centers[key] + centers[ordered_keys[idx + 1]]) / 2.0 if idx + 1 < len(ordered_keys) else fallback_hi
-        return (lo, hi)
-
+    room_x = min(anchors['room']) if 'room' in anchors else 240.0
+    bill_x = min(anchors['bill']) if 'bill' in anchors else 285.0
+    mgr_x = min(anchors['mgr']) if 'mgr' in anchors else 560.0
+    al_x = min(anchors['al']) if 'al' in anchors else 630.0
+    rem_x = min(anchors['rem']) if 'rem' in anchors else 678.0
     return {
-        'prop': mid_bounds('物件名', 105, 220),
-        'room': mid_bounds('部屋番号', 220, 280),
-        'addr': mid_bounds('住所', 425, 550),
-        'mgr': mid_bounds('管理人', 550, 630),
-        'al': mid_bounds('AL', 630, 680),
-        'rem': mid_bounds('備考', 680, 842),
+        'prop': (105.0, room_x - 20.0),
+        'room': (room_x - 20.0, bill_x - 8.0),
+        'addr': (430.0, mgr_x - 15.0),
+        'mgr': (mgr_x - 15.0, al_x - 8.0),
+        'al': (al_x - 8.0, rem_x - 8.0),
+        'rem': (rem_x - 8.0, 842.0),
     }
 
-def process_pdf_data(pdf_path):
+
+def extract_pdf_with_pdfplumber(pdf_path):
     extracted_data = []
-    stop_count, recovery_count = 0, 0
     mid_re = re.compile(r'^(?:MSE-\d+-\d+|MS-\d+-\d+|T-\d+-\d+|S\d{6,}|A\d{2}[A-Z0-9]+|\d+-[A-Z0-9-]+|\d+-\d{3,4}|\d{3,4})$')
     phone_tails = {'0057', '006-020', '020', '559', '997-', '926-055'}
+    is_kansai = '関西' in os.path.basename(pdf_path)
 
     with pdfplumber.open(pdf_path) as pdf:
-        for page_idx, page in enumerate(pdf.pages):
+        for page in pdf.pages:
             words = page.extract_words(keep_blank_chars=False)
             if not words:
                 continue
-
             bounds = detect_column_bounds_from_words(words)
-            if bounds is None:
-                bounds = {
-                    'prop': (105, 220),
-                    'room': (220, 280),
-                    'addr': (425, 550),
-                    'mgr': (550, 630),
-                    'al': (630, 680),
-                    'rem': (680, 842),
-                }
-
             sorted_w = sorted(words, key=lambda w: (w['top'], w['x0']))
             lines = []
             for w in sorted_w:
@@ -933,8 +1042,7 @@ def process_pdf_data(pdf_path):
             for ln in lines:
                 ln_txt = unicodedata.normalize('NFKC', "".join(w['text'] for w in sorted(ln, key=lambda x: x['x0'])))
                 if any(k in ln_txt for k in ['レジル:', 'ESPレジル:', '旧NTT-AE:', '旧オリックス:', '旧Eハウス:', 'ENTT-AE:', 'BNTT-AE:']):
-                    kind = 'NP' if any(k in ln_txt for k in ['オリックス', 'Eハウス', 'NP']) else 'レジル'
-                    sections.append((ln[0]['top'], kind))
+                    sections.append((ln[0]['top'], _normalize_kind(ln_txt)))
             sections.sort(key=lambda x: x[0])
 
             mid_entries = []
@@ -949,14 +1057,10 @@ def process_pdf_data(pdf_path):
                     mid_entries.append({'mid': first_txt, 'top': first_w['top']})
             mid_entries.sort(key=lambda x: x['top'])
 
-            if not mid_entries:
-                continue
-
             for idx, me in enumerate(mid_entries):
                 top_y = me['top']
                 prev_bound = (mid_entries[idx - 1]['top'] + top_y) / 2.0 if idx > 0 else 85.0
                 next_bound = (top_y + mid_entries[idx + 1]['top']) / 2.0 if idx + 1 < len(mid_entries) else page.height
-
                 kind = 'レジル'
                 for s_top, s_kind in sections:
                     if s_top < top_y:
@@ -966,9 +1070,9 @@ def process_pdf_data(pdf_path):
                 prop_words = [w for w in band_words if bounds['prop'][0] <= w['x0'] < bounds['prop'][1]]
                 room_words = [w for w in band_words if bounds['room'][0] <= w['x0'] < bounds['room'][1]]
                 addr_words = [w for w in band_words if bounds['addr'][0] <= w['x0'] < bounds['addr'][1]]
-                mgr_words  = [w for w in band_words if bounds['mgr'][0] <= w['x0'] < bounds['mgr'][1]]
-                al_words   = [w for w in band_words if bounds['al'][0] <= w['x0'] < bounds['al'][1]]
-                rem_words  = [w for w in band_words if bounds['rem'][0] <= w['x0'] < bounds['rem'][1]]
+                mgr_words = [w for w in band_words if bounds['mgr'][0] <= w['x0'] < bounds['mgr'][1]]
+                al_words = [w for w in band_words if bounds['al'][0] <= w['x0'] < bounds['al'][1]]
+                rem_words = [w for w in band_words if bounds['rem'][0] <= w['x0'] < bounds['rem'][1]]
 
                 prop_lines = []
                 for w in sorted(prop_words, key=lambda x: (round(x['top'] / 4.0), x['x0'])):
@@ -989,40 +1093,29 @@ def process_pdf_data(pdf_path):
                     room_val = me['mid']
 
                 addr_raw = _norm_text(" ".join(w['text'] for w in sorted(addr_words, key=lambda x: (x['top'], x['x0']))))
-                addr_val = re.sub(r'^\s*0+\s*', '', addr_raw)
-                if re.search(r'[都道府県]', addr_val):
-                    addr_val = re.sub(r'\s+', '', addr_val)
-                addr_val = re.sub(r'([都道府県市区町村郡])0', r'\1', addr_val)
+                addr_val = re.sub(r'^\s*[01]+\s*', '', addr_raw)
+                addr_val = re.sub(r'\s+', '', addr_val)
+                if not re.match(r'^(東京都|北海道|(?:大阪|京都)府|.{2,3}県)', addr_val):
+                    if is_kansai:
+                        if addr_val.startswith(('大阪市', '堺市', '豊中市', '吹田市', '箕面市', '門真市', '京都市', '宇治市', '枚方市')):
+                            addr_val = ('兵庫県' if addr_val.startswith(('神戸市', '明石市', '姫路市', '川辺郡')) else ('滋賀県' if addr_val.startswith('守山市') else ('京都府' if addr_val.startswith(('京都市', '宇治市', '枚方市')) else '大阪府'))) + addr_val
+                    else:
+                        if addr_val.startswith(('品川区', '板橋区', '文京区', '台東区', '八王子市')):
+                            addr_val = '東京都' + addr_val
+                        elif addr_val.startswith(('入間郡', '鴻巣市')):
+                            addr_val = '埼玉県' + addr_val
+                        elif addr_val.startswith(('四街道市', '船橋市')):
+                            addr_val = '千葉県' + addr_val
+                        elif addr_val.startswith(('茅ヶ崎市', '横須賀市', '横浜市', '藤沢市')):
+                            addr_val = '神奈川県' + addr_val
 
                 mgr_val = _norm_text(" ".join(w['text'] for w in sorted(mgr_words, key=lambda x: (x['top'], x['x0']))))
                 mgr_val = re.sub(r'^(?:要|訪問|投函)\s*', '', mgr_val)
-                mgr_val = re.sub(r'\s+', '', mgr_val) if re.search(r'\d+\s*時', mgr_val) else mgr_val
-
-                al_raw = _norm_text(" ".join(w['text'] for w in sorted(al_words, key=lambda x: (x['top'], x['x0']))))
-                al_val = '有' if ('あり' in al_raw or '有' in al_raw) else ('無' if ('なし' in al_raw or '無' in al_raw) else '')
-
-                rem_val = _norm_text("".join(w['text'] for w in sorted(rem_words, key=lambda x: (x['top'], x['x0']))))
-                rem_val = re.sub(r'■+', '■', rem_val).strip('■ ')
+                rem_val = re.sub(r'■+', '■', _norm_text("".join(w['text'] for w in sorted(rem_words, key=lambda x: (x['top'], x['x0']))))).strip('■ ')
                 rem_val = re.sub(r'^「+', '', rem_val)
+                al_val = _normalize_al(_norm_text(" ".join(w['text'] for w in sorted(al_words, key=lambda x: (x['top'], x['x0'])))))
 
-                if '文書投函' in mgr_val or '文書投函' in rem_val:
-                    action_status = '文書投函'
-                elif (
-                    ('復旧' in rem_val or '復旧' in mgr_val or '電気料金' in rem_val or '復旧費用' in rem_val)
-                    and '復旧費' not in rem_val
-                ) or ('電気料金' in rem_val and '復旧費用' in rem_val):
-                    action_status = '復旧'
-                else:
-                    action_status = '停止'
-
-                if action_status == '復旧':
-                    recovery_count += 1
-                else:
-                    stop_count += 1
-
-                if (next_bound - prev_bound) > 35:
-                    log_flush(f"⚠️ 結合行の可能性を検知 (p.{page_idx + 1}, MID={me['mid']}, 帯幅={next_bound - prev_bound:.1f}pt)", logging.WARNING)
-
+                action_status = _normalize_action_status('停止', mgr_val, rem_val)
                 if prop_name or room_val or addr_val:
                     extracted_data.append({
                         '停止or復旧': action_status,
@@ -1035,11 +1128,30 @@ def process_pdf_data(pdf_path):
                         'AL': al_val,
                         '備考': rem_val
                     })
+    return extracted_data
+
+
+def process_pdf_data(pdf_path):
+    extracted_data = None
+    try:
+        extracted_data = extract_pdf_with_gemini(pdf_path)
+        if extracted_data:
+            log_flush(f"🤖 Gemini AIでPDF抽出完了 ({os.path.basename(pdf_path)}: {len(extracted_data)}件)")
+    except Exception as e:
+        log_flush(f"⚠️ Gemini AI抽出失敗、pdfplumberへフォールバック: {e}", logging.WARNING)
+        extracted_data = None
 
     if not extracted_data:
-        return "対象データなし", 0, stop_count, recovery_count, "", None, []
+        extracted_data = extract_pdf_with_pdfplumber(pdf_path)
+        log_flush(f"📄 pdfplumberでPDF抽出完了 ({os.path.basename(pdf_path)}: {len(extracted_data)}件)")
 
+    if not extracted_data:
+        return "対象データなし", 0, 0, 0, "", None, []
+
+    stop_count = sum(1 for r in extracted_data if r.get('停止or復旧') != '復旧')
+    recovery_count = sum(1 for r in extracted_data if r.get('停止or復旧') == '復旧')
     return create_output_csv(extracted_data, stop_count, recovery_count)
+
 
 def process_excel_data(excel_path):
     full_sheet = pd.read_excel(excel_path, sheet_name='リスト', header=None).fillna('')
@@ -1053,6 +1165,7 @@ def process_excel_data(excel_path):
         raise ValueError("ヘッダーが見つかりませんでした。")
 
     cols = [str(x).strip() for x in full_sheet.iloc[header_idx]]
+
     def get_c(*names):
         for name in names:
             for idx, col_name in enumerate(cols):
@@ -1062,13 +1175,19 @@ def process_excel_data(excel_path):
 
     extracted_data = []
     current_action, current_type = '停止', 'NP'
-    suspension_keywords = {'＜レジル＞': 'レジル', '＜旧オリックス＞': 'NP', '＜旧Eハウス＞': 'NP', '＜旧NTT-AE＞': 'レジル', '＜ESP＞': 'レジル'}
+    suspension_keywords = {
+        '＜レジル＞': 'レジル',
+        '＜旧オリックス＞': 'NP',
+        '＜旧Eハウス＞': 'NP',
+        '＜旧NTT-AE＞': 'レジル',
+        '＜ESP＞': 'レジル'
+    }
     stop_count, recovery_count = 0, 0
 
     for i in range(header_idx + 1, len(full_sheet)):
         row = full_sheet.iloc[i]
         row_str = "".join([str(v) for v in row.values])
-        if any(k in row_str for k in ['＜復旧＞', '復旧', '復電']):
+        if any(k in row_str for k in ['＜復旧＞', '復電']):
             current_action = '復旧'
         else:
             for kw, t in suspension_keywords.items():
@@ -1098,7 +1217,7 @@ def process_excel_data(excel_path):
 
         al_col = get_c('AL', 'オートロック')
         al_raw = '' if al_col == -1 else str(row[al_col]).strip()
-        al_status = '' if (al_raw == '' or al_raw.lower() == 'nan') else ('有' if any(k in al_raw for k in ['放', '有', 'あり']) else '無')
+        al_status = '' if al_raw.lower() == 'nan' else _normalize_al(al_raw)
 
         remark_col = get_c('備考')
         remark_val = '' if remark_col == -1 else str(row[remark_col]).strip()
@@ -1108,23 +1227,28 @@ def process_excel_data(excel_path):
         kanri_val = '' if kanri_col == -1 else str(row[kanri_col]).strip()
         kanri_val = '' if kanri_val.lower() == 'nan' else kanri_val
 
-        action_status = '文書投函' if '文書投函' in remark_val else current_action
-        if ('復旧' in remark_val or '復旧' in kanri_val) and '復旧費' not in remark_val:
-            action_status = '復旧'
+        action_status = _normalize_action_status(current_action, kanri_val, remark_val)
         if action_status == '復旧':
             recovery_count += 1
         else:
             stop_count += 1
 
         extracted_data.append({
-            '停止or復旧': action_status, '物件種別': current_type, '物件名': obj_name,
-            '部屋番号': processed_room, '住所': full_address, 'ＭＩＤ': mid_val,
-            '管理人': kanri_val, 'AL': al_status, '備考': remark_val.replace('\n', ' ')
+            '停止or復旧': action_status,
+            '物件種別': current_type,
+            '物件名': obj_name,
+            '部屋番号': processed_room,
+            '住所': full_address,
+            'ＭＩＤ': mid_val,
+            '管理人': kanri_val,
+            'AL': al_status,
+            '備考': remark_val.replace('\n', ' ')
         })
 
     if not extracted_data:
         return "対象データなし", 0, stop_count, recovery_count, "", None, []
     return create_output_csv(extracted_data, stop_count, recovery_count)
+
 
 def create_output_csv(extracted_data, stop_count, recovery_count):
     REMARK_COL_2 = "レジル様記入備考" + " " * 52
@@ -1169,14 +1293,18 @@ def create_output_csv(extracted_data, stop_count, recovery_count):
         ]:
             row_dict[c] = '選択してください'
         row_dict[REMARK_COL_2] = d['備考']
+        row_dict['BLAS_ゴミ箱'] = 0
+        row_dict['BLAS_データ未完了'] = 0
+        row_dict['BLAS_画像未完了'] = 1
         final_rows.append(row_dict)
 
     df_final = pd.DataFrame(final_rows, columns=ALL_HEADERS)
     unique_csv_path = OUTPUT_CSV_PATH.parent / f"output_{datetime.datetime.now().strftime('%H%M%S')}.csv"
-    df_final.to_csv(unique_csv_path, index=False, encoding='utf-8-sig')
+    df_final.to_csv(unique_csv_path, index=False, encoding='cp932', errors='replace')
     first_address = next((d['住所'] for d in extracted_data if d.get('住所')), "")
     first_name = next((d['物件名'] for d in extracted_data if d.get('物件名')), "対象データ")
     return first_name, len(df_final), stop_count, recovery_count, first_address, unique_csv_path, extracted_data
+
 
 def wait_for_blas_import_result(driver, max_wait=30):
     elapsed = 0
@@ -1190,6 +1318,7 @@ def wait_for_blas_import_result(driver, max_wait=30):
         except Exception:
             pass
     return True, ""
+
 
 # --- メイン処理 ---
 if __name__ == '__main__':
@@ -1211,7 +1340,11 @@ if __name__ == '__main__':
             zip_ref.extractall(DOWNLOAD_DIR)
         os.remove(downloaded_file_path)
 
-    target_files = glob.glob(str(DOWNLOAD_DIR / '*.pdf')) + glob.glob(str(DOWNLOAD_DIR / '*.xlsx')) + glob.glob(str(DOWNLOAD_DIR / '*.xls'))
+    target_files = (
+        glob.glob(str(DOWNLOAD_DIR / '*.pdf'))
+        + glob.glob(str(DOWNLOAD_DIR / '*.xlsx'))
+        + glob.glob(str(DOWNLOAD_DIR / '*.xls'))
+    )
     if not target_files:
         log_flush("❌ PDF/Excelファイルが見つかりません。", logging.ERROR)
         exit(1)
